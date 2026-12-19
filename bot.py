@@ -305,7 +305,7 @@ async def stats(
     winner="Победитель",
     loser="Проигравший",
     score="Счёт (например, 3:0)",
-    stands="Стенды, на которых шел бой",
+    stands="Стенды, на которых шёл бой",
 )
 async def win(
     interaction: discord.Interaction,
@@ -368,7 +368,7 @@ async def win(
     embed.add_field(
         name=f"Match: {winner.display_name} vs {loser.display_name}",
         value=(
-            f"**{winner.display_name}** won {score} ({stands})\n\n"
+            f"**{winner.display_name}** won **{score}** · Stands: **{stands}**\n\n"
             f"🏆 Победитель: **{winner.display_name}** (Ранг: **{w_entry['rank']}**, **+{w_delta}** pts)\n"
             f"💀 Проигравший: **{loser.display_name}** (Ранг: **{l_entry['rank']}**, **{l_delta}** pts)"
         ),
