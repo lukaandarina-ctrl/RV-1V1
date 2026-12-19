@@ -2,6 +2,7 @@ import json
 import os
 import random
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import aiohttp
@@ -14,6 +15,7 @@ STATE_FILE = "leaderboard_state.json"
 
 POINTS_PER_WIN = 100
 LOSS_PENALTY = 100
+DEFAULT_FIND_RANGE = 300
 
 RANKS = [
     (0, "Unranked", 1583966904505073819),
@@ -97,6 +99,7 @@ def get_or_init_entry(data: dict, member: discord.Member) -> dict:
         "rank": rank_name,
         "name": member.display_name,
         "manual_rank": manual_rank,
+        "last_seen": int(entry.get("last_seen", time.time())),
     }
 
 
@@ -231,6 +234,10 @@ def is_staff(interaction: discord.Interaction) -> bool:
     return False
 
 
+def format_delta(delta: int) -> str:
+    return f"+{delta}" if delta >= 0 else str(delta)
+
+
 @tasks.loop(minutes=30)
 async def leaderboard_loop():
     await refresh_leaderboard()
@@ -298,6 +305,85 @@ async def stats(
 
 
 @tree.command(
+    name="find",
+    description="Найти соперников с близким количеством очков для 1v1",
+)
+@app_commands.describe(
+    range_pts="Допуск по очкам (по умолчанию 300)",
+    count="Сколько кандидатов показать (1–5)",
+)
+async def find(
+    interaction: discord.Interaction,
+    range_pts: int = DEFAULT_FIND_RANGE,
+    count: int = 3,
+):
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        await interaction.response.send_message(
+            "Команда доступна только на сервере.", ephemeral=True
+        )
+        return
+
+    range_pts = max(0, min(range_pts, 5000))
+    count = max(1, min(count, 5))
+
+    data = load_players()
+    caller_key = str(interaction.user.id)
+    caller_entry = get_or_init_entry(data, interaction.user)
+    caller_entry["last_seen"] = int(time.time())
+    data[caller_key] = caller_entry
+    save_players(data)
+
+    caller_points = caller_entry["points"]
+    candidates = []
+
+    for user_id, entry in data.items():
+        if user_id == caller_key or not user_id.isdigit():
+            continue
+        member = interaction.guild.get_member(int(user_id))
+        if member is None or member.bot:
+            continue
+        pts = int(entry.get("points", int(entry.get("wins", 0)) * POINTS_PER_WIN))
+        diff = abs(pts - caller_points)
+        rank_name = entry.get("rank") or get_rank_for_points(pts)[0]
+        candidates.append((diff, pts, member, rank_name))
+
+    if not candidates:
+        await interaction.response.send_message(
+            f"Пока нет других игроков в базе для подбора (твои очки: **{caller_points}** pts).",
+            ephemeral=True,
+        )
+        return
+
+    in_range = [c for c in candidates if c[0] <= range_pts]
+    pool = in_range if in_range else candidates
+    pool.sort(key=lambda item: (item[0], -item[1]))
+    selected = pool[:count]
+
+    header_note = (
+        f"в диапазоне **±{range_pts}** pts"
+        if in_range
+        else "в диапазоне никого нет — показаны ближайшие по рейтингу"
+    )
+
+    lines = []
+    for i, (diff, pts, member, rank_name) in enumerate(selected, start=1):
+        diff_label = "равный счёт" if diff == 0 else f"Δ {diff} pts"
+        lines.append(
+            f"**{i}.** {member.mention} — **{pts}** pts · *{rank_name}* ({diff_label})"
+        )
+
+    embed = discord.Embed(
+        title="🎯 1v1 Matchmaking",
+        description=(
+            f"Твой рейтинг: **{caller_points}** pts (*{caller_entry['rank']}*) — {header_note}\n\n"
+            + "\n".join(lines)
+        ),
+        color=discord.Color.dark_red(),
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+@tree.command(
     name="win",
     description="Записать победу в 1v1: обновить очки, счёт W/L, стенды и ранги обоих",
 )
@@ -335,10 +421,12 @@ async def win(
     w_entry["wins"] += 1
     w_entry["points"] = w_prev_points + POINTS_PER_WIN
     w_delta = w_entry["points"] - w_prev_points
+    w_entry["last_seen"] = int(time.time())
 
     l_entry["losses"] += 1
     l_entry["points"] = max(0, l_prev_points - LOSS_PENALTY)
     l_delta = l_entry["points"] - l_prev_points
+    l_entry["last_seen"] = int(time.time())
 
     if w_entry["manual_rank"]:
         matched = get_rank_by_name(w_entry["rank"])
@@ -369,8 +457,10 @@ async def win(
         name=f"Match: {winner.display_name} vs {loser.display_name}",
         value=(
             f"**{winner.display_name}** won **{score}** · Stands: **{stands}**\n\n"
-            f"🏆 Победитель: **{winner.display_name}** (Ранг: **{w_entry['rank']}**, **+{w_delta}** pts)\n"
-            f"💀 Проигравший: **{loser.display_name}** (Ранг: **{l_entry['rank']}**, **{l_delta}** pts)"
+            f"🏆 Победитель: **{winner.display_name}** (*{w_entry['rank']}*)\n"
+            f"└ Очки: **{w_prev_points}** → **{w_entry['points']}** pts (**{format_delta(w_delta)}**)\n\n"
+            f"💀 Проигравший: **{loser.display_name}** (*{l_entry['rank']}*)\n"
+            f"└ Очки: **{l_prev_points}** → **{l_entry['points']}** pts (**{format_delta(l_delta)}**)"
         ),
         inline=False,
     )
@@ -393,12 +483,14 @@ async def add_win(
 
     data = load_players()
     entry = get_or_init_entry(data, member)
+    prev_points = entry["points"]
     new_wins = max(0, entry["wins"] + amount)
     delta_wins = new_wins - entry["wins"]
     new_points = max(0, entry["points"] + delta_wins * POINTS_PER_WIN)
 
     entry["wins"] = new_wins
     entry["points"] = new_points
+    entry["last_seen"] = int(time.time())
 
     if entry["manual_rank"]:
         matched = get_rank_by_name(entry["rank"])
@@ -411,8 +503,10 @@ async def add_win(
     save_players(data)
     await sync_discord_rank_roles(member, role_id)
 
+    delta_pts = new_points - prev_points
     await interaction.response.send_message(
-        f"**{member.display_name}**: **{new_points}** pts | побед: **{new_wins}**, "
+        f"**{member.display_name}**: **{prev_points}** → **{new_points}** pts "
+        f"(**{format_delta(delta_pts)}**) | побед: **{new_wins}**, "
         f"поражений: **{entry['losses']}**, ранг: **{entry['rank']}**."
     )
 
@@ -443,6 +537,7 @@ async def set_rank(
     entry["points"] = threshold
     entry["rank"] = name
     entry["manual_rank"] = True
+    entry["last_seen"] = int(time.time())
 
     data[str(member.id)] = entry
     save_players(data)
@@ -469,6 +564,7 @@ async def clear_manual_rank(interaction: discord.Interaction, member: discord.Me
     rank_name, role_id = get_rank_for_points(entry["points"])
     entry["rank"] = rank_name
     entry["manual_rank"] = False
+    entry["last_seen"] = int(time.time())
 
     data[str(member.id)] = entry
     save_players(data)
