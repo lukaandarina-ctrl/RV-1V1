@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import random
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -458,15 +459,11 @@ async def stats(
 
 @tree.command(
     name="find",
-    description="Зафиксировать пару для 1v1 (кто кидает и противник)",
+    description="Подобрать случайного соперника для 1v1 (без выдачи ролей)",
 )
-@app_commands.describe(
-    opponent="Противник, с которым идёшь 1v1",
-    stands="Стенды (опционально)",
-)
+@app_commands.describe(stands="Стенды (опционально)")
 async def find(
     interaction: discord.Interaction,
-    opponent: discord.Member,
     stands: str = "Free pick",
 ):
     if not interaction.guild or not isinstance(interaction.user, discord.Member):
@@ -476,11 +473,6 @@ async def find(
         return
 
     challenger = interaction.user
-    if opponent.bot or opponent.id == challenger.id:
-        await interaction.response.send_message(
-            "Выбери живого соперника, а не себя или бота.", ephemeral=True
-        )
-        return
 
     if isinstance(interaction.channel, discord.Thread):
         if interaction.channel.archived and not interaction.channel.locked:
@@ -492,6 +484,24 @@ async def find(
             await interaction.channel.join()
         except Exception:
             pass
+
+    target_role = interaction.guild.get_role(TARGET_CHECK_ROLE_ID)
+    pool_source = target_role.members if target_role else interaction.guild.members
+    candidates = [
+        m for m in pool_source if not m.bot and m.id != challenger.id
+    ]
+    if not candidates:
+        candidates = [
+            m for m in interaction.guild.members if not m.bot and m.id != challenger.id
+        ]
+
+    if not candidates:
+        await interaction.response.send_message(
+            "Не нашлось соперника на сервере.", ephemeral=True
+        )
+        return
+
+    opponent = random.choice(candidates)
 
     data = load_players()
     caller_key = str(challenger.id)
