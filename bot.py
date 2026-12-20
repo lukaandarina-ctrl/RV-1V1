@@ -1,611 +1,383 @@
 import json
 import os
-import random
-import threading
-import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Optional
 
-import aiohttp
 import discord
 from discord import app_commands
-from discord.ext import commands, tasks
+from discord.ext import tasks
 
-DATA_FILE = "players.json"
-STATE_FILE = "leaderboard_state.json"
+# ================= КОНФИГ =================
+TOKEN = os.getenv("DISCORD_TOKEN", "")
+DATA_FILE = Path("ranked_data.json")
 
-POINTS_PER_WIN = 100
-LOSS_PENALTY = 100
-DEFAULT_FIND_RANGE = 300
+# Каналы
+FIND_1V1_CHANNEL_ID = 1583995644710756422
+LEADERBOARD_CHANNEL_ID = 1583979478726742046
+WIN_CHANNEL_ID = 1583995766093914133
 
-RANKS = [
-    (0, "Unranked", 1583966904505073819),
-    (500, "Silver", 1583966842546946079),
-    (1500, "Platinum", 1583966787043856485),
-    (3000, "Diamond", 1583966661562732594),
-    (5000, "Master", 1583966505899393084),
+# Роли доступа
+WIN_ALLOWED_ROLE_IDS = {
+    1583998761003253920,
+    # При необходимости добавь ID роли "1v1 респ":
+    # 0,
+}
+
+SENIOR_STAFF_ROLE_IDS = {
+    1547303825415602306,
+    1563280561513173072,
+    1549137837394366484,
+}
+
+# Ранги (Master удалён, Unranked -> Бронза)
+# Внимание: у Silver и Platinum в твоём конфиге сейчас одинаковый ID 1583966842546946079.
+RANK_TIERS = [
+    {"name": "Diamond",  "min_points": 2400, "role_id": 1583966904505073819},
+    {"name": "Platinum", "min_points": 1800, "role_id": 1583966842546946079},
+    {"name": "Gold",     "min_points": 1200, "role_id": 1583966787043856485},
+    {"name": "Silver",   "min_points": 900,  "role_id": 1583966842546946079},
+    {"name": "Бронза",   "min_points": 600,  "role_id": 1583966661562732594},
 ]
-STAFF_ROLE_ID = 0
 
-FALLBACK_DUCKS = [
-    "https://random-d.uk/api/v2/images/1.jpg",
-    "https://random-d.uk/api/v2/images/2.jpg",
-    "https://random-d.uk/api/v2/images/3.jpg",
-]
+ALL_RANK_ROLE_IDS = {t["role_id"] for t in RANK_TIERS}
+WIN_POINTS = 100
+DUCK_PENALTY = 50
 
 
-def load_json(path: str, default: dict) -> dict:
-    if not os.path.exists(path):
-        return dict(default)
+# ================= ХРАНИЛИЩЕ =================
+def load_data() -> dict:
+    if not DATA_FILE.exists():
+        return {"users": {}, "leaderboard_message_id": None}
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else dict(default)
+        raw = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+        raw.setdefault("users", {})
+        raw.setdefault("leaderboard_message_id", None)
+        return raw
     except (json.JSONDecodeError, OSError):
-        return dict(default)
+        return {"users": {}, "leaderboard_message_id": None}
 
 
-def save_json(path: str, data: dict) -> None:
-    tmp_path = f"{path}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, path)
+def save_data(data: dict) -> None:
+    DATA_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def load_players() -> dict:
-    return load_json(DATA_FILE, {})
+def get_user_record(data: dict, user_id: int) -> dict:
+    key = str(user_id)
+    if key not in data["users"]:
+        data["users"][key] = {
+            "points": 0,
+            "wins": 0,
+            "ducks": 0,
+            "rank": "Бронза",
+        }
+    record = data["users"][key]
+    if record.get("rank") in (None, "", "Unranked"):
+        record["rank"] = "Бронза"
+    return record
 
 
-def save_players(data: dict) -> None:
-    save_json(DATA_FILE, data)
+def resolve_rank(points: int) -> str:
+    for tier in RANK_TIERS:
+        if points >= tier["min_points"]:
+            return tier["name"]
+    return "Бронза"
 
 
-def load_lb_state() -> dict:
-    return load_json(STATE_FILE, {"channel_id": None, "message_id": None})
+# ================= ПРОВЕРКИ ПРАВ =================
+def has_any_role(member: discord.Member, role_ids: set[int]) -> bool:
+    if member.guild_permissions.administrator:
+        return True
+    return any(role.id in role_ids for role in member.roles)
 
 
-def save_lb_state(channel_id: int | None, message_id: int | None) -> None:
-    save_json(STATE_FILE, {"channel_id": channel_id, "message_id": message_id})
+def is_senior_staff(interaction: discord.Interaction) -> bool:
+    return isinstance(interaction.user, discord.Member) and has_any_role(
+        interaction.user, SENIOR_STAFF_ROLE_IDS
+    )
 
 
-def get_rank_for_points(points: int) -> tuple[str, int | None]:
-    current_name = RANKS[0][1]
-    current_role_id = RANKS[0][2]
-    for threshold, name, role_id in RANKS:
-        if points >= threshold:
-            current_name = name
-            current_role_id = role_id
-    return current_name, current_role_id
+def can_use_win(interaction: discord.Interaction) -> bool:
+    if not isinstance(interaction.user, discord.Member):
+        return False
+    return has_any_role(interaction.user, WIN_ALLOWED_ROLE_IDS | SENIOR_STAFF_ROLE_IDS)
 
 
-def get_rank_by_name(rank_name: str) -> tuple[int, str, int | None] | None:
-    for thresh, name, role_id in RANKS:
-        if name == rank_name:
-            return thresh, name, role_id
-    return None
+# ================= БОТ =================
+intents = discord.Intents.default()
+intents.members = True
+intents.message_content = True
+
+bot = discord.Client(intents=intents)
+tree = app_commands.CommandTree(bot)
+state = load_data()
 
 
-def get_or_init_entry(data: dict, member: discord.Member) -> dict:
-    key = str(member.id)
-    entry = data.get(key, {})
-    wins = int(entry.get("wins", 0))
-    losses = int(entry.get("losses", 0))
-    points = int(entry.get("points", wins * POINTS_PER_WIN))
-    manual_rank = bool(entry.get("manual_rank", False))
-    rank_name = entry.get("rank") or get_rank_for_points(points)[0]
-    return {
-        "wins": wins,
-        "losses": losses,
-        "points": points,
-        "rank": rank_name,
-        "name": member.display_name,
-        "manual_rank": manual_rank,
-        "last_seen": int(entry.get("last_seen", time.time())),
-    }
+async def sync_member_rank_roles(guild: discord.Guild, member: discord.Member, rank_name: str) -> None:
+    target_tier = next((t for t in RANK_TIERS if t["name"] == rank_name), None)
+    target_role_id = target_tier["role_id"] if target_tier else None
 
-
-async def sync_discord_rank_roles(
-    member: discord.Member, target_role_id: int | None
-) -> None:
-    managed_ids = {role_id for _, _, role_id in RANKS if role_id}
-    if not managed_ids:
-        return
-    to_remove = [
-        r for r in member.roles if r.id in managed_ids and r.id != target_role_id
+    roles_to_remove = [
+        r for r in member.roles
+        if r.id in ALL_RANK_ROLE_IDS and r.id != target_role_id
     ]
-    if to_remove:
+    if roles_to_remove:
         try:
-            await member.remove_roles(*to_remove, reason="Auto rank update")
+            await member.remove_roles(*roles_to_remove, reason="Ranked rank update")
         except discord.Forbidden:
             pass
-    if target_role_id:
-        role = member.guild.get_role(target_role_id)
-        if role and role not in member.roles:
+
+    if target_role_id is not None:
+        target_role = guild.get_role(target_role_id)
+        if target_role and target_role not in member.roles:
             try:
-                await member.add_roles(role, reason="Auto rank update")
+                await member.add_roles(target_role, reason="Ranked rank update")
             except discord.Forbidden:
                 pass
 
 
-def build_leaderboard_embed(guild: discord.Guild | None, data: dict) -> discord.Embed:
-    sorted_players = sorted(
-        data.items(),
-        key=lambda item: int(
-            item[1].get("points", int(item[1].get("wins", 0)) * POINTS_PER_WIN)
-        ),
+async def apply_points_and_sync(
+    guild: Optional[discord.Guild],
+    user_id: int,
+    delta_points: int = 0,
+    delta_wins: int = 0,
+    delta_ducks: int = 0,
+    forced_rank: Optional[str] = None,
+) -> dict:
+    rec = get_user_record(state, user_id)
+    rec["points"] = max(0, int(rec["points"]) + delta_points)
+    rec["wins"] = max(0, int(rec["wins"]) + delta_wins)
+    rec["ducks"] = max(0, int(rec["ducks"]) + delta_ducks)
+
+    new_rank = forced_rank if forced_rank else resolve_rank(rec["points"])
+    rec["rank"] = new_rank
+    save_data(state)
+
+    if guild is not None:
+        member = guild.get_member(user_id)
+        if member is None:
+            try:
+                member = await guild.fetch_member(user_id)
+            except discord.NotFound:
+                member = None
+        if member is not None:
+            await sync_member_rank_roles(guild, member, new_rank)
+
+    return rec
+
+
+def build_leaderboard_embed(guild: Optional[discord.Guild]) -> discord.Embed:
+    users = state.get("users", {})
+    sorted_users = sorted(
+        users.items(),
+        key=lambda item: (item[1].get("points", 0), item[1].get("wins", 0)),
         reverse=True,
     )[:15]
 
+    lines = []
+    for idx, (uid, info) in enumerate(sorted_users, start=1):
+        member = guild.get_member(int(uid)) if guild else None
+        name = member.display_name if member else f"<@{uid}>"
+        pts = info.get("points", 0)
+        wins = info.get("wins", 0)
+        rank = info.get("rank", "Бронза")
+        if rank == "Unranked":
+            rank = "Бронза"
+        lines.append(f"**{idx}.** {name} — **{pts} pts** | {rank} | Побед: {wins}")
+
     embed = discord.Embed(
-        title="Leaderboard — 1v1",
+        title="Рейтинговый лидерборд",
+        description="\n".join(lines) if lines else "Пока нет записей в рейтинге.",
         color=discord.Color.dark_red(),
     )
-
-    if not sorted_players:
-        embed.description = "Пока нет записей."
-        return embed
-
-    lines = []
-    for idx, (user_id, entry) in enumerate(sorted_players, start=1):
-        wins = int(entry.get("wins", 0))
-        losses = int(entry.get("losses", 0))
-        points = int(entry.get("points", wins * POINTS_PER_WIN))
-        rank_name = entry.get("rank") or get_rank_for_points(points)[0]
-        manual_tag = " [manual]" if entry.get("manual_rank") else ""
-        member = (
-            guild.get_member(int(user_id)) if guild and user_id.isdigit() else None
-        )
-        name = member.display_name if member else entry.get("name") or f"User {user_id}"
-        lines.append(
-            f"**{idx}.** {name} — **{points}** pts ({wins}W / {losses}L) · *{rank_name}*{manual_tag}"
-        )
-
-    embed.description = "\n".join(lines)
     return embed
 
 
-async def refresh_leaderboard(
-    force_channel: discord.abc.Messageable | None = None,
-) -> tuple[bool, str]:
-    state = load_lb_state()
-    channel = force_channel
-
-    if channel is None:
-        channel_id = state.get("channel_id")
-        if not channel_id:
-            return False, "Канал лидерборда ещё не задан. Используй `/init_lb`."
-        fetched = bot.get_channel(int(channel_id))
-        if fetched is None:
-            try:
-                fetched = await bot.fetch_channel(int(channel_id))
-            except Exception:
-                return False, "Не удалось найти канал лидерборда."
-        channel = fetched
-
-    guild = getattr(channel, "guild", None)
-    data = load_players()
-    embed = build_leaderboard_embed(guild, data)
-
-    old_message_id = state.get("message_id")
-    if old_message_id and hasattr(channel, "fetch_message"):
-        try:
-            old_msg = await channel.fetch_message(int(old_message_id))
-            await old_msg.delete()
-        except Exception:
-            pass
-
-    new_msg = await channel.send(embed=embed)
-    channel_id_val = getattr(channel, "id", None)
-    save_lb_state(channel_id_val, new_msg.id)
-    return True, f"Лидерборд обновлён в <#{channel_id_val}>."
-
-
-class KeepAliveHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"OK")
-
-    def log_message(self, format, *args):
+async def update_leaderboard_message() -> None:
+    channel = bot.get_channel(LEADERBOARD_CHANNEL_ID)
+    if not isinstance(channel, discord.TextChannel):
         return
 
+    embed = build_leaderboard_embed(channel.guild)
+    msg_id = state.get("leaderboard_message_id")
 
-def start_keep_alive() -> None:
-    port = int(os.getenv("PORT", "10000"))
-    server = HTTPServer(("0.0.0.0", port), KeepAliveHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    if msg_id:
+        try:
+            msg = await channel.fetch_message(int(msg_id))
+            await msg.edit(embed=embed)
+            return
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
 
-
-intents = discord.Intents.default()
-intents.members = True
-
-bot = commands.Bot(command_prefix="!", intents=intents)
-tree = bot.tree
-
-
-def is_staff(interaction: discord.Interaction) -> bool:
-    if not interaction.guild or not isinstance(interaction.user, discord.Member):
-        return False
-    perms = interaction.user.guild_permissions
-    if perms.administrator or perms.manage_guild:
-        return True
-    if STAFF_ROLE_ID:
-        return any(r.id == STAFF_ROLE_ID for r in interaction.user.roles)
-    return False
+    msg = await channel.send(embed=embed)
+    state["leaderboard_message_id"] = msg.id
+    save_data(state)
 
 
-def format_delta(delta: int) -> str:
-    return f"+{delta}" if delta >= 0 else str(delta)
-
-
-@tasks.loop(minutes=30)
-async def leaderboard_loop():
-    await refresh_leaderboard()
-
-
-@leaderboard_loop.before_loop
-async def before_leaderboard_loop():
-    await bot.wait_until_ready()
+@tasks.loop(minutes=2)
+async def leaderboard_loop() -> None:
+    await update_leaderboard_message()
 
 
 @bot.event
-async def on_ready():
-    try:
-        await tree.sync()
-    except Exception as e:
-        print(f"Sync error: {e}")
-
+async def on_ready() -> None:
+    await tree.sync()
     if not leaderboard_loop.is_running():
         leaderboard_loop.start()
-
+    await update_leaderboard_message()
     print(f"Logged in as {bot.user} (ID: {bot.user.id})")
 
 
-@tree.command(
-    name="init_lb",
-    description="Инициализировать и запустить автообновление лидерборда каждые 30 минут",
-)
-@app_commands.describe(channel="Канал для лидерборда (по умолчанию — текущий)")
-async def init_lb(
-    interaction: discord.Interaction, channel: discord.TextChannel | None = None
-):
-    if not is_staff(interaction):
-        await interaction.response.send_message("Недостаточно прав.", ephemeral=True)
-        return
-
-    target_channel = channel or interaction.channel
-    if target_channel is None:
+# ================= КОМАНДЫ =================
+@tree.command(name="find", description="Поиск соперника для матча 1v1")
+async def cmd_find(interaction: discord.Interaction) -> None:
+    if interaction.channel_id != FIND_1V1_CHANNEL_ID:
         await interaction.response.send_message(
-            "Не удалось определить канал.", ephemeral=True
+            f"Использовать `/find` можно только в <#{FIND_1V1_CHANNEL_ID}>.",
+            ephemeral=True,
         )
         return
 
-    await interaction.response.defer(ephemeral=True)
-    ok, msg = await refresh_leaderboard(force_channel=target_channel)
-    if not leaderboard_loop.is_running():
-        leaderboard_loop.start()
-    await interaction.followup.send(msg, ephemeral=True)
+    rec = get_user_record(state, interaction.user.id)
+    embed = discord.Embed(
+        title="Поиск 1v1",
+        description=f"{interaction.user.mention} ищет соперника на матч 1v1.",
+        color=discord.Color.blurple(),
+    )
+    embed.add_field(name="Ранг", value=rec["rank"], inline=True)
+    embed.add_field(name="Очки", value=str(rec["points"]), inline=True)
+    await interaction.response.send_message(embed=embed)
 
 
-@tree.command(name="stats", description="Показать очки, победы, поражения и ранг")
+@tree.command(name="stats", description="Показать статистику игрока")
 @app_commands.describe(member="Игрок (по умолчанию — ты)")
-async def stats(
-    interaction: discord.Interaction, member: discord.Member | None = None
-):
+async def cmd_stats(interaction: discord.Interaction, member: Optional[discord.Member] = None) -> None:
     target = member or interaction.user
-    data = load_players()
-    entry = get_or_init_entry(data, target)
-    manual_note = " (ручной)" if entry["manual_rank"] else ""
-    await interaction.response.send_message(
-        f"**{target.display_name}** — **{entry['points']}** pts | "
-        f"побед: **{entry['wins']}**, поражений: **{entry['losses']}** | "
-        f"ранг: **{entry['rank']}**{manual_note}",
+    rec = get_user_record(state, target.id)
+    embed = discord.Embed(title=f"Статистика — {target.display_name}", color=discord.Color.red())
+    embed.add_field(name="Ранг", value=rec["rank"], inline=True)
+    embed.add_field(name="Очки", value=str(rec["points"]), inline=True)
+    embed.add_field(name="Победы", value=str(rec["wins"]), inline=True)
+    embed.add_field(name="Штрафы (/duck)", value=str(rec["ducks"]), inline=True)
+    await interaction.response.send_message(embed=embed)
+
+
+@tree.command(name="win", description="Зафиксировать победу 1v1")
+@app_commands.describe(winner="Победитель", loser="Проигравший", score="Счёт (например, 3:1)")
+async def cmd_win(
+    interaction: discord.Interaction,
+    winner: discord.Member,
+    loser: discord.Member,
+    score: Optional[str] = None,
+) -> None:
+    if not can_use_win(interaction):
+        await interaction.response.send_message("Недостаточно прав для `/win`.", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    rec = await apply_points_and_sync(
+        interaction.guild,
+        winner.id,
+        delta_points=WIN_POINTS,
+        delta_wins=1,
+    )
+    get_user_record(state, loser.id)
+    save_data(state)
+
+    win_channel = bot.get_channel(WIN_CHANNEL_ID)
+    if isinstance(win_channel, discord.TextChannel):
+        embed = discord.Embed(title="Результат матча 1v1", color=discord.Color.green())
+        embed.add_field(name="Победитель", value=winner.mention, inline=True)
+        embed.add_field(name="Проигравший", value=loser.mention, inline=True)
+        if score:
+            embed.add_field(name="Счёт", value=score, inline=True)
+        embed.add_field(name="Награда", value=f"+{WIN_POINTS} pts (итого: {rec['points']}, ранг: {rec['rank']})", inline=False)
+        await win_channel.send(embed=embed)
+
+    await update_leaderboard_message()
+    await interaction.followup.send(f"Победа {winner.mention} записана в <#{WIN_CHANNEL_ID}>.", ephemeral=True)
+
+
+@tree.command(name="add_win", description="Начислить победу вручную (высший стафф)")
+@app_commands.describe(member="Игрок", count="Количество побед", points="Очки за победу")
+async def cmd_add_win(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    count: int = 1,
+    points: int = WIN_POINTS,
+) -> None:
+    if not is_senior_staff(interaction):
+        await interaction.response.send_message("Команда доступна только высшему стаффу.", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    rec = await apply_points_and_sync(
+        interaction.guild,
+        member.id,
+        delta_points=count * points,
+        delta_wins=count,
+    )
+    await update_leaderboard_message()
+    await interaction.followup.send(
+        f"{member.mention}: +{count} побед, очков {rec['points']}, ранг {rec['rank']}.",
         ephemeral=True,
     )
 
 
-@tree.command(
-    name="find",
-    description="Найти соперников с близким количеством очков для 1v1",
-)
-@app_commands.describe(
-    range_pts="Допуск по очкам (по умолчанию 300)",
-    count="Сколько кандидатов показать (1–5)",
-)
-async def find(
-    interaction: discord.Interaction,
-    range_pts: int = DEFAULT_FIND_RANGE,
-    count: int = 3,
-):
-    if not interaction.guild or not isinstance(interaction.user, discord.Member):
-        await interaction.response.send_message(
-            "Команда доступна только на сервере.", ephemeral=True
-        )
+@tree.command(name="set_rank", description="Выдать/задать ранг вручную (высший стафф)")
+@app_commands.describe(member="Игрок", rank="Бронза, Silver, Gold, Platinum или Diamond")
+async def cmd_set_rank(interaction: discord.Interaction, member: discord.Member, rank: str) -> None:
+    if not is_senior_staff(interaction):
+        await interaction.response.send_message("Команда доступна только высшему стаффу.", ephemeral=True)
         return
 
-    range_pts = max(0, min(range_pts, 5000))
-    count = max(1, min(count, 5))
-
-    data = load_players()
-    caller_key = str(interaction.user.id)
-    caller_entry = get_or_init_entry(data, interaction.user)
-    caller_entry["last_seen"] = int(time.time())
-    data[caller_key] = caller_entry
-    save_players(data)
-
-    caller_points = caller_entry["points"]
-    candidates = []
-
-    for user_id, entry in data.items():
-        if user_id == caller_key or not user_id.isdigit():
-            continue
-        member = interaction.guild.get_member(int(user_id))
-        if member is None or member.bot:
-            continue
-        pts = int(entry.get("points", int(entry.get("wins", 0)) * POINTS_PER_WIN))
-        diff = abs(pts - caller_points)
-        rank_name = entry.get("rank") or get_rank_for_points(pts)[0]
-        candidates.append((diff, pts, member, rank_name))
-
-    if not candidates:
+    tier = next((t for t in RANK_TIERS if t["name"].lower() == rank.lower()), None)
+    if tier is None:
         await interaction.response.send_message(
-            f"Пока нет других игроков в базе для подбора (твои очки: **{caller_points}** pts).",
+            "Доступные ранги: Бронза, Silver, Gold, Platinum, Diamond.",
             ephemeral=True,
         )
         return
 
-    in_range = [c for c in candidates if c[0] <= range_pts]
-    pool = in_range if in_range else candidates
-    pool.sort(key=lambda item: (item[0], -item[1]))
-    selected = pool[:count]
-
-    header_note = (
-        f"в диапазоне **±{range_pts}** pts"
-        if in_range
-        else "в диапазоне никого нет — показаны ближайшие по рейтингу"
+    await interaction.response.defer(ephemeral=True)
+    rec = get_user_record(state, member.id)
+    target_points = max(rec["points"], tier["min_points"])
+    await apply_points_and_sync(
+        interaction.guild,
+        member.id,
+        delta_points=target_points - rec["points"],
+        forced_rank=tier["name"],
     )
-
-    lines = []
-    for i, (diff, pts, member, rank_name) in enumerate(selected, start=1):
-        diff_label = "равный счёт" if diff == 0 else f"Δ {diff} pts"
-        lines.append(
-            f"**{i}.** {member.mention} — **{pts}** pts · *{rank_name}* ({diff_label})"
-        )
-
-    embed = discord.Embed(
-        title="🎯 1v1 Matchmaking",
-        description=(
-            f"Твой рейтинг: **{caller_points}** pts (*{caller_entry['rank']}*) — {header_note}\n\n"
-            + "\n".join(lines)
-        ),
-        color=discord.Color.dark_red(),
-    )
-    await interaction.response.send_message(embed=embed)
+    await update_leaderboard_message()
+    await interaction.followup.send(f"Ранг {tier['name']} выдан {member.mention}.", ephemeral=True)
 
 
-@tree.command(
-    name="win",
-    description="Записать победу в 1v1: обновить очки, счёт W/L, стенды и ранги обоих",
-)
-@app_commands.describe(
-    winner="Победитель",
-    loser="Проигравший",
-    score="Счёт (например, 3:0)",
-    stands="Стенды, на которых шёл бой",
-)
-async def win(
+@tree.command(name="duck", description="Выдать штраф по очкам (высший стафф)")
+@app_commands.describe(member="Игрок", penalty="Штраф в очках (по умолчанию 50)", reason="Причина")
+async def cmd_duck(
     interaction: discord.Interaction,
-    winner: discord.Member,
-    loser: discord.Member,
-    score: str,
-    stands: str,
-):
-    if not is_staff(interaction):
-        await interaction.response.send_message("Недостаточно прав.", ephemeral=True)
+    member: discord.Member,
+    penalty: int = DUCK_PENALTY,
+    reason: Optional[str] = None,
+) -> None:
+    if not is_senior_staff(interaction):
+        await interaction.response.send_message("Команда доступна только высшему стаффу.", ephemeral=True)
         return
 
-    if winner.id == loser.id:
-        await interaction.response.send_message(
-            "Победитель и проигравший не могут быть одним человеком.",
-            ephemeral=True,
-        )
-        return
-
-    data = load_players()
-    w_entry = get_or_init_entry(data, winner)
-    l_entry = get_or_init_entry(data, loser)
-
-    w_prev_points = w_entry["points"]
-    l_prev_points = l_entry["points"]
-
-    w_entry["wins"] += 1
-    w_entry["points"] = w_prev_points + POINTS_PER_WIN
-    w_delta = w_entry["points"] - w_prev_points
-    w_entry["last_seen"] = int(time.time())
-
-    l_entry["losses"] += 1
-    l_entry["points"] = max(0, l_prev_points - LOSS_PENALTY)
-    l_delta = l_entry["points"] - l_prev_points
-    l_entry["last_seen"] = int(time.time())
-
-    if w_entry["manual_rank"]:
-        matched = get_rank_by_name(w_entry["rank"])
-        w_role_id = matched[2] if matched else RANKS[0][2]
-    else:
-        w_rank, w_role_id = get_rank_for_points(w_entry["points"])
-        w_entry["rank"] = w_rank
-
-    if l_entry["manual_rank"]:
-        matched = get_rank_by_name(l_entry["rank"])
-        l_role_id = matched[2] if matched else RANKS[0][2]
-    else:
-        l_rank, l_role_id = get_rank_for_points(l_entry["points"])
-        l_entry["rank"] = l_rank
-
-    data[str(winner.id)] = w_entry
-    data[str(loser.id)] = l_entry
-    save_players(data)
-
-    await sync_discord_rank_roles(winner, w_role_id)
-    await sync_discord_rank_roles(loser, l_role_id)
-
-    embed = discord.Embed(
-        title="⚔️ 1v1 Match Result",
-        color=discord.Color.dark_red(),
+    await interaction.response.defer(ephemeral=True)
+    rec = await apply_points_and_sync(
+        interaction.guild,
+        member.id,
+        delta_points=-abs(penalty),
+        delta_ducks=1,
     )
-    embed.add_field(
-        name=f"Match: {winner.display_name} vs {loser.display_name}",
-        value=(
-            f"**{winner.display_name}** won **{score}** · Stands: **{stands}**\n\n"
-            f"🏆 Победитель: **{winner.display_name}** (*{w_entry['rank']}*)\n"
-            f"└ Очки: **{w_prev_points}** → **{w_entry['points']}** pts (**{format_delta(w_delta)}**)\n\n"
-            f"💀 Проигравший: **{loser.display_name}** (*{l_entry['rank']}*)\n"
-            f"└ Очки: **{l_prev_points}** → **{l_entry['points']}** pts (**{format_delta(l_delta)}**)"
-        ),
-        inline=False,
-    )
-    await interaction.response.send_message(embed=embed)
-
-
-@tree.command(
-    name="add_win",
-    description="Добавить победы (+100 очков за победу) и пересчитать ранг",
-)
-@app_commands.describe(
-    member="Игрок", amount="Сколько побед добавить (можно отрицательное)"
-)
-async def add_win(
-    interaction: discord.Interaction, member: discord.Member, amount: int = 1
-):
-    if not is_staff(interaction):
-        await interaction.response.send_message("Недостаточно прав.", ephemeral=True)
-        return
-
-    data = load_players()
-    entry = get_or_init_entry(data, member)
-    prev_points = entry["points"]
-    new_wins = max(0, entry["wins"] + amount)
-    delta_wins = new_wins - entry["wins"]
-    new_points = max(0, entry["points"] + delta_wins * POINTS_PER_WIN)
-
-    entry["wins"] = new_wins
-    entry["points"] = new_points
-    entry["last_seen"] = int(time.time())
-
-    if entry["manual_rank"]:
-        matched = get_rank_by_name(entry["rank"])
-        role_id = matched[2] if matched else RANKS[0][2]
-    else:
-        rank_name, role_id = get_rank_for_points(new_points)
-        entry["rank"] = rank_name
-
-    data[str(member.id)] = entry
-    save_players(data)
-    await sync_discord_rank_roles(member, role_id)
-
-    delta_pts = new_points - prev_points
-    await interaction.response.send_message(
-        f"**{member.display_name}**: **{prev_points}** → **{new_points}** pts "
-        f"(**{format_delta(delta_pts)}**) | побед: **{new_wins}**, "
-        f"поражений: **{entry['losses']}**, ранг: **{entry['rank']}**."
-    )
-
-
-@tree.command(
-    name="set_rank",
-    description="Вручную задать ранг (с откатом очков до порога и фиксацией)",
-)
-@app_commands.describe(member="Игрок", rank_name="Название ранга")
-@app_commands.choices(
-    rank_name=[app_commands.Choice(name=name, value=name) for _, name, _ in RANKS]
-)
-async def set_rank(
-    interaction: discord.Interaction, member: discord.Member, rank_name: str
-):
-    if not is_staff(interaction):
-        await interaction.response.send_message("Недостаточно прав.", ephemeral=True)
-        return
-
-    matched = get_rank_by_name(rank_name)
-    if not matched:
-        await interaction.response.send_message("Ранг не найден.", ephemeral=True)
-        return
-
-    threshold, name, role_id = matched
-    data = load_players()
-    entry = get_or_init_entry(data, member)
-    entry["points"] = threshold
-    entry["rank"] = name
-    entry["manual_rank"] = True
-    entry["last_seen"] = int(time.time())
-
-    data[str(member.id)] = entry
-    save_players(data)
-    await sync_discord_rank_roles(member, role_id)
-
-    await interaction.response.send_message(
-        f"Ранг **{name}** зафиксирован для **{member.display_name}** "
-        f"(очков: **{entry['points']}**, побед: **{entry['wins']}**, поражений: **{entry['losses']}**)."
-    )
-
-
-@tree.command(
-    name="clear_manual_rank",
-    description="Снять ручную фиксацию ранга и вернуть автопересчёт по очкам",
-)
-@app_commands.describe(member="Игрок")
-async def clear_manual_rank(interaction: discord.Interaction, member: discord.Member):
-    if not is_staff(interaction):
-        await interaction.response.send_message("Недостаточно прав.", ephemeral=True)
-        return
-
-    data = load_players()
-    entry = get_or_init_entry(data, member)
-    rank_name, role_id = get_rank_for_points(entry["points"])
-    entry["rank"] = rank_name
-    entry["manual_rank"] = False
-    entry["last_seen"] = int(time.time())
-
-    data[str(member.id)] = entry
-    save_players(data)
-    await sync_discord_rank_roles(member, role_id)
-
-    await interaction.response.send_message(
-        f"Автопересчёт возвращён для **{member.display_name}** — ранг: **{rank_name}** ({entry['points']} pts)."
-    )
-
-
-@tree.command(name="duck", description="Прислать случайную утку")
-async def duck(interaction: discord.Interaction):
-    await interaction.response.defer()
-    image_url = None
-    try:
-        timeout = aiohttp.ClientTimeout(total=8)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get("https://random-d.uk/api/v2/random") as resp:
-                if resp.status == 200:
-                    payload = await resp.json()
-                    image_url = payload.get("url")
-    except Exception:
-        image_url = None
-
-    if not image_url:
-        image_url = random.choice(FALLBACK_DUCKS)
-
-    embed = discord.Embed(title="🦆 Random Duck", color=discord.Color.gold())
-    embed.set_image(url=image_url)
-    await interaction.followup.send(embed=embed)
-
-
-def main():
-    token = os.getenv("DISCORD_TOKEN") or os.getenv("TOKEN")
-    if not token:
-        raise RuntimeError(
-            "Не задана переменная окружения DISCORD_TOKEN (или TOKEN)."
-        )
-    start_keep_alive()
-    bot.run(token)
+    await update_leaderboard_message()
+    msg = f"Штраф -{abs(penalty)} pts для {member.mention}. Очков: {rec['points']}, ранг: {rec['rank']}."
+    if reason:
+        msg += f" Причина: {reason}"
+    await interaction.followup.send(msg, ephemeral=True)
 
 
 if __name__ == "__main__":
-    main()
+    if not TOKEN:
+        raise RuntimeError("Не задана переменная окружения DISCORD_TOKEN.")
+    bot.run(TOKEN)
