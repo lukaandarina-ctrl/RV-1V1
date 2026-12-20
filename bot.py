@@ -1,14 +1,17 @@
+import asyncio
 import json
 import os
 from pathlib import Path
 from typing import Optional
 
+from aiohttp import web
 import discord
 from discord import app_commands
 from discord.ext import tasks
 
 # ================= КОНФИГ =================
 TOKEN = os.getenv("DISCORD_TOKEN", "")
+PORT = int(os.getenv("PORT", "10000"))
 DATA_FILE = Path("ranked_data.json")
 
 # Каналы
@@ -30,7 +33,7 @@ SENIOR_STAFF_ROLE_IDS = {
 }
 
 # Ранги (Master удалён, Unranked -> Бронза)
-# Внимание: у Silver и Platinum в твоём конфиге сейчас одинаковый ID 1583966842546946079.
+# Внимание: у Silver и Platinum в конфиге сейчас одинаковый ID 1583966842546946079.
 RANK_TIERS = [
     {"name": "Diamond",  "min_points": 2400, "role_id": 1583966904505073819},
     {"name": "Platinum", "min_points": 1800, "role_id": 1583966842546946079},
@@ -377,7 +380,35 @@ async def cmd_duck(
     await interaction.followup.send(msg, ephemeral=True)
 
 
-if __name__ == "__main__":
+# ================= HEALTHCHECK ДЛЯ RENDER =================
+async def start_health_server() -> web.AppRunner:
+    app = web.Application()
+
+    async def health(_request: web.Request) -> web.Response:
+        return web.Response(text="ok")
+
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    print(f"Health server listening on 0.0.0.0:{PORT}")
+    return runner
+
+
+async def main() -> None:
     if not TOKEN:
         raise RuntimeError("Не задана переменная окружения DISCORD_TOKEN.")
-    bot.run(TOKEN)
+
+    runner = await start_health_server()
+    try:
+        async with bot:
+            await bot.start(TOKEN)
+    finally:
+        await runner.cleanup()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
