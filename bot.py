@@ -15,7 +15,6 @@ STATE_FILE = "leaderboard_state.json"
 POINTS_PER_WIN = 100
 LOSS_PENALTY = 100
 DUCK_PENALTY = 100
-DEFAULT_FIND_RANGE = 300
 
 FIND_1V1_CHANNEL_ID = 1583995644710756422
 LEADERBOARD_CHANNEL_ID = 1583979478726742046
@@ -150,6 +149,7 @@ async def sync_discord_rank_roles(
     member: discord.Member,
     target_role_id: int | None,
     extra_one_time_role_ids: list[int] | None = None,
+    sync_divider: bool = False,
 ) -> None:
     managed_ids = {role_id for _, _, role_id in RANKS if role_id}
     if managed_ids:
@@ -169,10 +169,13 @@ async def sync_discord_rank_roles(
             except discord.Forbidden:
                 pass
 
-    one_time_ids = [DIVIDER_1V1_ROLE_ID]
+    one_time_ids: list[int] = []
+    if sync_divider and DIVIDER_1V1_ROLE_ID:
+        one_time_ids.append(DIVIDER_1V1_ROLE_ID)
     if extra_one_time_role_ids:
         one_time_ids.extend(extra_one_time_role_ids)
-    await ensure_one_time_roles(member, one_time_ids, reason="One-time divider sync")
+    if one_time_ids:
+        await ensure_one_time_roles(member, one_time_ids, reason="One-time role sync")
 
 
 def find_top_player_id(guild: discord.Guild, data: dict) -> int | None:
@@ -455,20 +458,27 @@ async def stats(
 
 @tree.command(
     name="find",
-    description="Найти соперников с близким количеством очков для 1v1",
+    description="Зафиксировать пару для 1v1 (кто кидает и противник)",
 )
 @app_commands.describe(
-    range_pts="Допуск по очкам (по умолчанию 300)",
-    count="Сколько кандидатов показать (1–5)",
+    opponent="Противник, с которым идёшь 1v1",
+    stands="Стенды (опционально)",
 )
 async def find(
     interaction: discord.Interaction,
-    range_pts: int = DEFAULT_FIND_RANGE,
-    count: int = 3,
+    opponent: discord.Member,
+    stands: str = "Free pick",
 ):
     if not interaction.guild or not isinstance(interaction.user, discord.Member):
         await interaction.response.send_message(
             "Команда доступна только на сервере.", ephemeral=True
+        )
+        return
+
+    challenger = interaction.user
+    if opponent.bot or opponent.id == challenger.id:
+        await interaction.response.send_message(
+            "Выбери живого соперника, а не себя или бота.", ephemeral=True
         )
         return
 
@@ -483,64 +493,17 @@ async def find(
         except Exception:
             pass
 
-    range_pts = max(0, min(range_pts, 5000))
-    count = max(1, min(count, 5))
-
     data = load_players()
-    caller_key = str(interaction.user.id)
-    caller_entry = get_or_init_entry(data, interaction.user)
+    caller_key = str(challenger.id)
+    caller_entry = get_or_init_entry(data, challenger)
     caller_entry["last_seen"] = int(time.time())
     data[caller_key] = caller_entry
     save_players(data)
 
-    caller_points = caller_entry["points"]
-    candidates = []
-
-    for user_id, entry in data.items():
-        if user_id == caller_key or not user_id.isdigit():
-            continue
-        member = interaction.guild.get_member(int(user_id))
-        if member is None or member.bot:
-            continue
-        pts = get_entry_points(entry)
-        diff = abs(pts - caller_points)
-        rank_name = normalize_rank_name(entry.get("rank"), pts)
-        candidates.append((diff, pts, member, rank_name))
-
-    if not candidates:
-        await interaction.response.send_message(
-            f"Пока нет других игроков в базе для подбора (твои очки: **{caller_points}** pts).",
-            ephemeral=True,
-        )
-        return
-
-    in_range = [c for c in candidates if c[0] <= range_pts]
-    pool = in_range if in_range else candidates
-    pool.sort(key=lambda item: (item[0], -item[1]))
-    selected = pool[:count]
-
-    header_note = (
-        f"в диапазоне **±{range_pts}** pts"
-        if in_range
-        else "в диапазоне никого нет — показаны ближайшие по рейтингу"
+    await interaction.response.send_message(
+        f"{challenger.mention} идёт 1v1 против {opponent.mention} · стенды: **{stands}**. "
+        f"После боя пинганите 1v1 респа."
     )
-
-    lines = []
-    for i, (diff, pts, member, rank_name) in enumerate(selected, start=1):
-        diff_label = "равный счёт" if diff == 0 else f"Δ {diff} pts"
-        lines.append(
-            f"**{i}.** {member.mention} — **{pts}** pts · *{rank_name}* ({diff_label})"
-        )
-
-    embed = discord.Embed(
-        title="🎯 1v1 Matchmaking",
-        description=(
-            f"Твой рейтинг: **{caller_points}** pts (*{caller_entry['rank']}*) — {header_note}\n\n"
-            + "\n".join(lines)
-        ),
-        color=discord.Color.dark_red(),
-    )
-    await interaction.response.send_message(embed=embed)
 
 
 @tree.command(
@@ -856,7 +819,7 @@ async def reset_season(interaction: discord.Interaction):
         entry["last_seen"] = now_ts
         data[str(member.id)] = entry
 
-        await sync_discord_rank_roles(member, BRONZE_ROLE_ID)
+        await sync_discord_rank_roles(member, BRONZE_ROLE_ID, sync_divider=True)
         updated_count += 1
 
     save_players(data)
