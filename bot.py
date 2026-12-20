@@ -21,12 +21,17 @@ FIND_1V1_CHANNEL_ID = 1583995644710756422
 LEADERBOARD_CHANNEL_ID = 1583979478726742046
 WIN_CHANNEL_ID = 1583995766093914133
 
+TARGET_CHECK_ROLE_ID = 1547306227883835573
+DIVIDER_1V1_ROLE_ID = 1583998626600853534
+DUCK_ROLE_ID = 1560657876643745932
+
 RANKS = [
     (0, "Бронза", 1583966661562732594),
     (500, "Silver", 1583966842546946079),
     (1500, "Platinum", 1583966787043856485),
     (3000, "Diamond", 1583966904505073819),
 ]
+BRONZE_ROLE_ID = RANKS[0][2]
 STAFF_ROLE_ID = 0
 WIN_ALLOWED_ROLE_IDS = {1583998761003253920}
 SENIOR_STAFF_ROLE_IDS = {
@@ -117,20 +122,39 @@ def get_or_init_entry(data: dict, member: discord.Member) -> dict:
     }
 
 
-async def sync_discord_rank_roles(
-    member: discord.Member, target_role_id: int | None
+async def ensure_one_time_roles(
+    member: discord.Member, role_ids: list[int], reason: str
 ) -> None:
-    managed_ids = {role_id for _, _, role_id in RANKS if role_id}
-    if not managed_ids:
-        return
-    to_remove = [
-        r for r in member.roles if r.id in managed_ids and r.id != target_role_id
-    ]
-    if to_remove:
+    existing_ids = {r.id for r in member.roles}
+    to_add: list[discord.Role] = []
+    for role_id in role_ids:
+        if not role_id or role_id in existing_ids:
+            continue
+        role = member.guild.get_role(role_id)
+        if role is not None:
+            to_add.append(role)
+    if to_add:
         try:
-            await member.remove_roles(*to_remove, reason="Auto rank update")
+            await member.add_roles(*to_add, reason=reason)
         except discord.Forbidden:
             pass
+
+
+async def sync_discord_rank_roles(
+    member: discord.Member,
+    target_role_id: int | None,
+    extra_one_time_role_ids: list[int] | None = None,
+) -> None:
+    managed_ids = {role_id for _, _, role_id in RANKS if role_id}
+    if managed_ids:
+        to_remove = [
+            r for r in member.roles if r.id in managed_ids and r.id != target_role_id
+        ]
+        if to_remove:
+            try:
+                await member.remove_roles(*to_remove, reason="Auto rank update")
+            except discord.Forbidden:
+                pass
     if target_role_id:
         role = member.guild.get_role(target_role_id)
         if role and role not in member.roles:
@@ -138,6 +162,11 @@ async def sync_discord_rank_roles(
                 await member.add_roles(role, reason="Auto rank update")
             except discord.Forbidden:
                 pass
+
+    one_time_ids = [DIVIDER_1V1_ROLE_ID]
+    if extra_one_time_role_ids:
+        one_time_ids.extend(extra_one_time_role_ids)
+    await ensure_one_time_roles(member, one_time_ids, reason="One-time divider sync")
 
 
 def build_leaderboard_embed(guild: discord.Guild | None, data: dict) -> discord.Embed:
@@ -703,7 +732,11 @@ async def duck(
 
     data[str(member.id)] = entry
     save_players(data)
-    await sync_discord_rank_roles(member, role_id)
+    await sync_discord_rank_roles(
+        member,
+        role_id,
+        extra_one_time_role_ids=[DUCK_ROLE_ID] if DUCK_ROLE_ID else None,
+    )
 
     embed = discord.Embed(
         title="⚔️ 1v1 Match Result",
@@ -722,6 +755,60 @@ async def duck(
     if interaction.channel_id != WIN_CHANNEL_ID:
         await send_match_log(embed)
     schedule_leaderboard_refresh()
+
+
+@tree.command(
+    name="reset",
+    description="Сброс сезона: участникам с целевой ролью выдаёт Бронзу и разделитель 1v1",
+)
+async def reset_season(interaction: discord.Interaction):
+    if not is_staff(interaction):
+        await interaction.response.send_message("Недостаточно прав.", ephemeral=True)
+        return
+
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message(
+            "Команда доступна только на сервере.", ephemeral=True
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+
+    target_role = guild.get_role(TARGET_CHECK_ROLE_ID)
+    if target_role is None:
+        await interaction.followup.send(
+            f"Не найдена целевая роль `{TARGET_CHECK_ROLE_ID}`.", ephemeral=True
+        )
+        return
+
+    data = load_players()
+    now_ts = int(time.time())
+    updated_count = 0
+
+    for member in target_role.members:
+        if member.bot:
+            continue
+
+        entry = get_or_init_entry(data, member)
+        entry["wins"] = 0
+        entry["losses"] = 0
+        entry["points"] = 0
+        entry["rank"] = RANKS[0][1]
+        entry["manual_rank"] = False
+        entry["last_seen"] = now_ts
+        data[str(member.id)] = entry
+
+        await sync_discord_rank_roles(member, BRONZE_ROLE_ID)
+        updated_count += 1
+
+    save_players(data)
+    schedule_leaderboard_refresh()
+
+    await interaction.followup.send(
+        f"Сезон сброшен. Обработано участников с ролью <@&{TARGET_CHECK_ROLE_ID}>: **{updated_count}**.",
+        ephemeral=True,
+    )
 
 
 def main():
