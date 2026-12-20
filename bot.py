@@ -22,14 +22,16 @@ LEADERBOARD_CHANNEL_ID = 1583979478726742046
 WIN_CHANNEL_ID = 1583995766093914133
 
 TARGET_CHECK_ROLE_ID = 1547306227883835573
+MEMBER_ROLE_ID = TARGET_CHECK_ROLE_ID
 DIVIDER_1V1_ROLE_ID = 1583998626600853534
 DUCK_ROLE_ID = 1560657876643745932
 APEX_VIOLENT_ROLE_ID = 1560760503012163684
 
 BRONZE_ROLE_ID = 1583966505899393084
+SILVER_ROLE_ID = 1583966661562732594
 RANKS = [
     (0, "Бронза", BRONZE_ROLE_ID),
-    (500, "Silver", BRONZE_ROLE_ID),
+    (500, "Silver", SILVER_ROLE_ID),
     (1500, "Platinum", BRONZE_ROLE_ID),
     (3000, "Diamond", BRONZE_ROLE_ID),
 ]
@@ -459,7 +461,7 @@ async def stats(
 
 @tree.command(
     name="find",
-    description="Подобрать случайного соперника для 1v1 (без выдачи ролей)",
+    description="Подобрать случайного соперника с ролью мембера для 1v1 (без выдачи ролей)",
 )
 @app_commands.describe(stands="Стенды (опционально)")
 async def find(
@@ -485,19 +487,19 @@ async def find(
         except Exception:
             pass
 
-    target_role = interaction.guild.get_role(TARGET_CHECK_ROLE_ID)
-    pool_source = target_role.members if target_role else interaction.guild.members
+    member_role = interaction.guild.get_role(MEMBER_ROLE_ID)
+    if member_role is None:
+        await interaction.response.send_message(
+            f"Не найдена роль мембера `{MEMBER_ROLE_ID}`.", ephemeral=True
+        )
+        return
+
     candidates = [
-        m for m in pool_source if not m.bot and m.id != challenger.id
+        m for m in member_role.members if not m.bot and m.id != challenger.id
     ]
     if not candidates:
-        candidates = [
-            m for m in interaction.guild.members if not m.bot and m.id != challenger.id
-        ]
-
-    if not candidates:
         await interaction.response.send_message(
-            "Не нашлось соперника на сервере.", ephemeral=True
+            "Не нашлось соперника с ролью мембера на сервере.", ephemeral=True
         )
         return
 
