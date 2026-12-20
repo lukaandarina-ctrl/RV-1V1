@@ -24,14 +24,16 @@ WIN_CHANNEL_ID = 1583995766093914133
 TARGET_CHECK_ROLE_ID = 1547306227883835573
 DIVIDER_1V1_ROLE_ID = 1583998626600853534
 DUCK_ROLE_ID = 1560657876643745932
+APEX_VIOLENT_ROLE_ID = 1560760503012163684
 
+BRONZE_ROLE_ID = 1583966505899393084
 RANKS = [
-    (0, "Бронза", 1583966661562732594),
-    (500, "Silver", 1583966842546946079),
-    (1500, "Platinum", 1583966787043856485),
-    (3000, "Diamond", 1583966904505073819),
+    (0, "Бронза", BRONZE_ROLE_ID),
+    (500, "Silver", BRONZE_ROLE_ID),
+    (1500, "Platinum", BRONZE_ROLE_ID),
+    (3000, "Diamond", BRONZE_ROLE_ID),
 ]
-BRONZE_ROLE_ID = RANKS[0][2]
+
 STAFF_ROLE_ID = 0
 WIN_ALLOWED_ROLE_IDS = {1583998761003253920}
 SENIOR_STAFF_ROLE_IDS = {
@@ -76,6 +78,10 @@ def load_lb_state() -> dict:
 
 def save_lb_state(channel_id: int | None, message_id: int | None) -> None:
     save_json(STATE_FILE, {"channel_id": channel_id, "message_id": message_id})
+
+
+def get_entry_points(entry: dict) -> int:
+    return int(entry.get("points", int(entry.get("wins", 0)) * POINTS_PER_WIN))
 
 
 def get_rank_by_name(rank_name: str) -> tuple[int, str, int | None] | None:
@@ -169,12 +175,56 @@ async def sync_discord_rank_roles(
     await ensure_one_time_roles(member, one_time_ids, reason="One-time divider sync")
 
 
+def find_top_player_id(guild: discord.Guild, data: dict) -> int | None:
+    best_user_id: int | None = None
+    best_points = 0
+
+    for user_id, entry in data.items():
+        if not user_id.isdigit() or not isinstance(entry, dict):
+            continue
+        uid = int(user_id)
+        member = guild.get_member(uid)
+        if member is None or member.bot:
+            continue
+        pts = get_entry_points(entry)
+        if pts <= 0:
+            continue
+        if best_user_id is None or pts > best_points:
+            best_points = pts
+            best_user_id = uid
+
+    return best_user_id
+
+
+async def sync_apex_role(guild: discord.Guild | None, data: dict) -> None:
+    if guild is None or not APEX_VIOLENT_ROLE_ID:
+        return
+    apex_role = guild.get_role(APEX_VIOLENT_ROLE_ID)
+    if apex_role is None:
+        return
+
+    leader_id = find_top_player_id(guild, data)
+
+    for holder in list(apex_role.members):
+        if holder.id != leader_id:
+            try:
+                await holder.remove_roles(apex_role, reason="No longer #1 on 1v1 leaderboard")
+            except discord.Forbidden:
+                pass
+
+    if leader_id is not None:
+        leader = guild.get_member(leader_id)
+        if leader is not None and apex_role not in leader.roles:
+            try:
+                await leader.add_roles(apex_role, reason="Top 1 on 1v1 leaderboard")
+            except discord.Forbidden:
+                pass
+
+
 def build_leaderboard_embed(guild: discord.Guild | None, data: dict) -> discord.Embed:
     sorted_players = sorted(
         data.items(),
-        key=lambda item: int(
-            item[1].get("points", int(item[1].get("wins", 0)) * POINTS_PER_WIN)
-        ),
+        key=lambda item: get_entry_points(item[1] if isinstance(item[1], dict) else {}),
         reverse=True,
     )[:15]
 
@@ -191,15 +241,16 @@ def build_leaderboard_embed(guild: discord.Guild | None, data: dict) -> discord.
     for idx, (user_id, entry) in enumerate(sorted_players, start=1):
         wins = int(entry.get("wins", 0))
         losses = int(entry.get("losses", 0))
-        points = int(entry.get("points", wins * POINTS_PER_WIN))
+        points = get_entry_points(entry)
         rank_name = normalize_rank_name(entry.get("rank"), points)
         manual_tag = " [manual]" if entry.get("manual_rank") else ""
         member = (
             guild.get_member(int(user_id)) if guild and user_id.isdigit() else None
         )
         name = member.display_name if member else entry.get("name") or f"User {user_id}"
+        crown = " 👑" if idx == 1 and points > 0 else ""
         lines.append(
-            f"**{idx}.** {name} — **{points}** pts ({wins}W / {losses}L) · *{rank_name}*{manual_tag}"
+            f"**{idx}.** {name}{crown} — **{points}** pts ({wins}W / {losses}L) · *{rank_name}*{manual_tag}"
         )
 
     embed.description = "\n".join(lines)
@@ -255,6 +306,7 @@ async def refresh_leaderboard(
 
     guild = getattr(channel, "guild", None)
     data = load_players()
+    await sync_apex_role(guild, data)
     embed = build_leaderboard_embed(guild, data)
 
     await delete_previous_leaderboards(channel, state.get("message_id"))
@@ -450,7 +502,7 @@ async def find(
         member = interaction.guild.get_member(int(user_id))
         if member is None or member.bot:
             continue
-        pts = int(entry.get("points", int(entry.get("wins", 0)) * POINTS_PER_WIN))
+        pts = get_entry_points(entry)
         diff = abs(pts - caller_points)
         rank_name = normalize_rank_name(entry.get("rank"), pts)
         candidates.append((diff, pts, member, rank_name))
@@ -540,7 +592,7 @@ async def win(
         w_rank = normalize_rank_name(w_entry["rank"], w_entry["points"])
         w_entry["rank"] = w_rank
         matched = get_rank_by_name(w_rank)
-        w_role_id = matched[2] if matched else RANKS[0][2]
+        w_role_id = matched[2] if matched else BRONZE_ROLE_ID
     else:
         w_rank, w_role_id = get_rank_for_points(w_entry["points"])
         w_entry["rank"] = w_rank
@@ -549,7 +601,7 @@ async def win(
         l_rank = normalize_rank_name(l_entry["rank"], l_entry["points"])
         l_entry["rank"] = l_rank
         matched = get_rank_by_name(l_rank)
-        l_role_id = matched[2] if matched else RANKS[0][2]
+        l_role_id = matched[2] if matched else BRONZE_ROLE_ID
     else:
         l_rank, l_role_id = get_rank_for_points(l_entry["points"])
         l_entry["rank"] = l_rank
@@ -560,6 +612,7 @@ async def win(
 
     await sync_discord_rank_roles(winner, w_role_id)
     await sync_discord_rank_roles(loser, l_role_id)
+    await sync_apex_role(interaction.guild, data)
 
     embed = discord.Embed(
         title="⚔️ 1v1 Match Result",
@@ -611,7 +664,7 @@ async def add_win(
         rank_name = normalize_rank_name(entry["rank"], new_points)
         entry["rank"] = rank_name
         matched = get_rank_by_name(rank_name)
-        role_id = matched[2] if matched else RANKS[0][2]
+        role_id = matched[2] if matched else BRONZE_ROLE_ID
     else:
         rank_name, role_id = get_rank_for_points(new_points)
         entry["rank"] = rank_name
@@ -619,6 +672,7 @@ async def add_win(
     data[str(member.id)] = entry
     save_players(data)
     await sync_discord_rank_roles(member, role_id)
+    await sync_apex_role(interaction.guild, data)
 
     delta_pts = new_points - prev_points
     await interaction.response.send_message(
@@ -660,6 +714,7 @@ async def set_rank(
     data[str(member.id)] = entry
     save_players(data)
     await sync_discord_rank_roles(member, role_id)
+    await sync_apex_role(interaction.guild, data)
 
     await interaction.response.send_message(
         f"Ранг **{name}** зафиксирован для **{member.display_name}** "
@@ -688,6 +743,7 @@ async def clear_manual_rank(interaction: discord.Interaction, member: discord.Me
     data[str(member.id)] = entry
     save_players(data)
     await sync_discord_rank_roles(member, role_id)
+    await sync_apex_role(interaction.guild, data)
 
     await interaction.response.send_message(
         f"Автопересчёт возвращён для **{member.display_name}** — ранг: **{rank_name}** ({entry['points']} pts)."
@@ -725,7 +781,7 @@ async def duck(
         rank_name = normalize_rank_name(entry["rank"], entry["points"])
         entry["rank"] = rank_name
         matched = get_rank_by_name(rank_name)
-        role_id = matched[2] if matched else RANKS[0][2]
+        role_id = matched[2] if matched else BRONZE_ROLE_ID
     else:
         rank_name, role_id = get_rank_for_points(entry["points"])
         entry["rank"] = rank_name
@@ -737,6 +793,7 @@ async def duck(
         role_id,
         extra_one_time_role_ids=[DUCK_ROLE_ID] if DUCK_ROLE_ID else None,
     )
+    await sync_apex_role(interaction.guild, data)
 
     embed = discord.Embed(
         title="⚔️ 1v1 Match Result",
@@ -803,6 +860,7 @@ async def reset_season(interaction: discord.Interaction):
         updated_count += 1
 
     save_players(data)
+    await sync_apex_role(guild, data)
     schedule_leaderboard_refresh()
 
     await interaction.followup.send(
